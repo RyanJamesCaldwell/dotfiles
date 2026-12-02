@@ -67,13 +67,21 @@ zsh-startup-profile() {
 }
 
 # oh-my-zsh
+{{- $profile := dig "profile" "personal" . -}}
+{{- $profilePath := joinPath .chezmoi.homeDir ".chezmoi_profile" -}}
+{{- with stat $profilePath -}}
+  {{- $value := trim (include $profilePath) -}}
+  {{- if $value -}}
+    {{- $profile = $value -}}
+  {{- end -}}
+{{- end }}
 CHEZMOI_PROFILE_CHOICES=(personal work)
 if [[ -n "${CHEZMOI_PROFILE:-}" ]]; then
   profile="$CHEZMOI_PROFILE"
 elif [[ -s "$HOME/.chezmoi_profile" ]]; then
   profile="$(<"$HOME/.chezmoi_profile")"
 else
-  profile="{{ dig "profile" "personal" . }}"
+  profile="{{ $profile }}"
 fi
 
 if [[ -z "$profile" ]]; then

@@ -1,3 +1,8 @@
-# Repository tooling, not dotfiles. Without this chezmoi would treat tools/ as
-# something to install and create ~/tools.
+# Repository tooling, docs, and nested upstream git metadata, not dotfiles.
 tools
+docs
+AGENTS.md
+README.md
+install.sh
+.config/nvim/.git
+.config/nvim/.github
