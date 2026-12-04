@@ -2,10 +2,12 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,7 +73,7 @@ class ApplyTests(unittest.TestCase):
     def render(self, text, ci=''):
         result = subprocess.run(self.command('execute-template'), input=text, text=True,
                                 capture_output=True, env=dict(self.env, CI=ci))
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, 'chezmoi template rendering failed')
         return result.stdout
 
     def apply(self, *args, success=True, ci=''):
@@ -95,12 +97,29 @@ class ApplyTests(unittest.TestCase):
 
     def test_ci_omits_private_source_and_hooks(self):
         data = tomllib.loads(self.render((ROOT / '.chezmoiexternal.toml').read_text(), ci='1'))
-        self.assertNotIn(TARGET, data)
+        self.assertFalse(TARGET in data, 'Private source must be omitted in CI')
         for hook in HOOKS:
-            self.assertEqual(self.render((ROOT / hook).read_text(), ci='1').strip(), '')
+            self.assertFalse(bool(self.render((ROOT / hook).read_text(), ci='1').strip()),
+                             f'{hook} must not render in CI')
         self.apply(ci='1')
         self.assertFalse((self.home / TARGET).exists())
         self.assertFalse((self.home / 'local-state.txt').exists())
+
+    def test_ci_failures_do_not_expose_rendered_data(self):
+        marker = 'SYNTHETIC_PRIVATE_CONTENT'
+        config = f'[{json.dumps(TARGET)}]\nurl = "{marker}"\n'
+        for outputs in ([config], ['', marker]):
+            with self.subTest(outputs=outputs):
+                with mock.patch.object(self, 'render', side_effect=outputs):
+                    with self.assertRaises(AssertionError) as error:
+                        self.test_ci_omits_private_source_and_hooks()
+                self.assertNotIn(marker, str(error.exception))
+
+        process = subprocess.CompletedProcess([], 1, stdout='', stderr=marker)
+        with mock.patch('subprocess.run', return_value=process):
+            with self.assertRaises(AssertionError) as error:
+                self.render('')
+        self.assertNotIn(marker, str(error.exception))
 
     def test_literal_shell_metacharacters_in_destination(self):
         self.home = self.root / "home$synthetic_unset_variable 'quoted'"
@@ -141,6 +160,29 @@ class ApplyTests(unittest.TestCase):
         (checkout / 'keep').write_text('user data')
         self.apply(success=False)
         self.assertEqual((checkout / 'keep').read_text(), 'user data')
+
+    def test_rewritten_origin_is_refused(self):
+        self.apply()
+        checkout = self.home / TARGET
+        foreign = self.root / 'foreign-source'
+        self.git(self.root, 'clone', '--quiet', str(self.remote), str(foreign))
+        (foreign / 'payload.txt').write_text('foreign')
+        self.git(foreign, 'add', 'payload.txt')
+        self.git(foreign, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                 'commit', '--quiet', '-m', 'Synthetic foreign change')
+        self.git(checkout, 'config', f'url.{foreign.as_uri()}.insteadOf', self.remote.as_uri())
+        self.apply(success=False)
+        self.assertEqual((self.home / 'local-state.txt').read_text(), 'one')
+
+    def test_external_worktree_is_preserved(self):
+        self.apply()
+        checkout = self.home / TARGET
+        other = self.root / 'other-worktree'
+        shutil.copytree(checkout, other, ignore=shutil.ignore_patterns('.git'))
+        self.git(checkout, 'config', 'core.worktree', str(other))
+        self.update_remote('two')
+        self.apply(success=False)
+        self.assertEqual((other / 'payload.txt').read_text(), 'one')
 
     def test_detached_checkout_fast_forwards(self):
         self.apply()

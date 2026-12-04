@@ -225,42 +225,6 @@ brew_formula_installed() {
   [[ -n "$prefix" && ( -d "${prefix}/Cellar/${name}" || -d "${prefix}/opt/${name}" ) ]]
 }
 
-brew_cask_installed() {
-  local prefix="$1" name="${2##*/}"
-  [[ -n "$prefix" && -d "${prefix}/Caskroom/${name}" ]]
-}
-
-# Fast filesystem check against Cellar/Caskroom avoids spawning Ruby Homebrew
-# (~10-30s) when every entry in Brewfile is already installed.
-brewfile_has_missing_entries() {
-  local prefix="$1" brewfile="$2"
-  [[ -n "$prefix" && -f "$brewfile" ]] || return 0
-
-  local kind entry
-  while IFS=$'\t' read -r kind entry; do
-    [[ -n "$entry" ]] || continue
-    case "$kind" in
-      brew) brew_formula_installed "$prefix" "$entry" || return 0 ;;
-      cask) brew_cask_installed "$prefix" "$entry" || return 0 ;;
-    esac
-  done < <(awk '
-    /^[[:space:]]*brew[[:space:]]+["\047]/ {
-      q = match($0, /["\047]/) ? substr($0, RSTART, 1) : "\""
-      s = substr($0, RSTART + 1)
-      sub(q ".*$", "", s)
-      print "brew\t" s
-    }
-    /^[[:space:]]*cask[[:space:]]+["\047]/ {
-      q = match($0, /["\047]/) ? substr($0, RSTART, 1) : "\""
-      s = substr($0, RSTART + 1)
-      sub(q ".*$", "", s)
-      print "cask\t" s
-    }
-  ' "$brewfile")
-
-  return 1
-}
-
 ensure_brew_source_repo() {
   if [[ -z "$BREWFILE" && ! -d "$CHEZMOI_SOURCE_DIR" ]] && command_exists git; then
     log "Cloning dotfiles repository for Brewfile..."
@@ -325,9 +289,7 @@ install_macos_packages() {
   ensure_brew_source_repo
 
   if [[ -n "$BREWFILE" ]]; then
-    if brewfile_has_missing_entries "$prefix" "$BREWFILE"; then
-      run brew bundle install --no-upgrade --file "$BREWFILE"
-    fi
+    run brew bundle install --no-upgrade --file "$BREWFILE"
   else
     warn "No Brewfile found; skipping brew bundle step."
   fi
@@ -363,7 +325,7 @@ install_macos_packages() {
 #   curl                    apt `curl`
 #   eza                     GitHub release binary
 #   fd                      apt `fd-find` (binary is fdfind, shimmed to fd)
-#   fzf                     GitHub release binary (apt fzf lacks `fzf --zsh`)
+#   fzf                     apt `fzf`, upgraded from GitHub when too old
 #   gh                      GitHub release binary
 #   git                     apt `git`
 #   git-delta               GitHub release binary
@@ -414,6 +376,7 @@ LINUX_CORE_APT_PACKAGES=(
   curl
   fd-find
   file
+  fzf
   git
   gnupg
   jq
@@ -503,7 +466,7 @@ apt_missing_packages() {
 # single apt-cache policy invocation instead of looping apt-get install.
 apt_available_packages() {
   (( $# == 0 )) && return 0
-  apt-cache policy "$@" 2>/dev/null | awk '
+  LC_ALL=C apt-cache policy "$@" 2>/dev/null | awk '
     /^[^[:space:]].*:$/ { pkg = substr($0, 1, length($0) - 1) }
     /^[[:space:]]*Candidate:[[:space:]]+/ {
       cand = $2
@@ -547,7 +510,7 @@ ensure_apt_packages() {
     fi
   fi
 
-  run apt_get update -qq -o Acquire::Languages=none
+  run apt_get update -qq -o Acquire::Languages=none || return $?
 
   local -a to_install=()
   if (( ${#missing_core[@]} > 0 )); then
@@ -818,7 +781,6 @@ ensure_linux_neovim() {
 
   share_dir="${HOME}/.local/share"
   mkdir -p "$share_dir" "$LOCAL_BIN" || return 1
-  tmp_dir="$(mktemp -d "${share_dir}/.nvim-release.XXXXXX")"
 
   local downloaded=""
   local -a candidates=("nvim-linux-${arch}.tar.gz")
@@ -826,18 +788,18 @@ ensure_linux_neovim() {
   [[ "$arch" == "x86_64" ]] && candidates+=("nvim-linux64.tar.gz")
 
   for asset in "${candidates[@]}"; do
-    rm -rf "${tmp_dir:?}"/*
+    tmp_dir="$(mktemp -d "${share_dir}/.nvim-release.XXXXXX")" || return 1
     log "Downloading Neovim latest (${asset})"
     if curl_fast "https://github.com/neovim/neovim/releases/latest/download/${asset}" |
        tar -xz -C "$tmp_dir"; then
       downloaded="$asset"
       break
     fi
+    rm -rf "$tmp_dir"
   done
 
   if [[ -z "$downloaded" ]]; then
     warn "Could not download a Neovim release for ${arch}."
-    rm -rf "$tmp_dir"
     return 1
   fi
 
@@ -1161,7 +1123,12 @@ install_linux_packages() {
 # ---------------------------------------------------------------------------
 
 ensure_oh_my_zsh() {
-  [[ -f "${HOME}/.oh-my-zsh/oh-my-zsh.sh" ]] && return 0
+  local target="${HOME}/.oh-my-zsh"
+  [[ -f "${target}/oh-my-zsh.sh" ]] && return 0
+  if [[ -e "$target" || -L "$target" ]]; then
+    warn "Existing ${target} is incomplete; leaving it unchanged."
+    return 1
+  fi
   log "Installing oh-my-zsh..."
   local tmp_dir
   tmp_dir="$(mktemp -d "${HOME}/.oh-my-zsh.XXXXXX")"
@@ -1171,8 +1138,12 @@ ensure_oh_my_zsh() {
     -c fetch.fsck.zeroPaddedFilemode=ignore \
     -c receive.fsck.zeroPaddedFilemode=ignore \
     https://github.com/ohmyzsh/ohmyzsh.git "$tmp_dir"; then
-    rm -rf "${HOME}/.oh-my-zsh"
-    mv "$tmp_dir" "${HOME}/.oh-my-zsh"
+    if [[ -e "$target" || -L "$target" ]]; then
+      warn "${target} appeared during installation; leaving it unchanged."
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+    mv "$tmp_dir" "$target" || { rm -rf "$tmp_dir"; return 1; }
     return 0
   fi
   rm -rf "$tmp_dir"
@@ -1188,16 +1159,18 @@ report_login_shell() {
 }
 
 ensure_pnpm_setup() {
-  command_exists pnpm || return 0
-  # Chezmoi owns ~/.zshrc and already exports PNPM_HOME and adds it to PATH;
-  # avoid running `pnpm setup`, which appends duplicate lines to ~/.zshrc.
-  if [[ "$OS_FAMILY" == "darwin" ]]; then
-    PNPM_HOME="${PNPM_HOME:-${HOME}/Library/pnpm}"
-  else
-    PNPM_HOME="${PNPM_HOME:-${HOME}/.local/share/pnpm}"
+  if command_exists pnpm; then
+    if [[ "$OS_FAMILY" == "darwin" ]]; then
+      PNPM_HOME="${PNPM_HOME:-${HOME}/Library/pnpm}"
+      mkdir -p "${PNPM_HOME}" 2>/dev/null || warn "Could not create PNPM_HOME at ${PNPM_HOME}"
+      pnpm setup >/dev/null 2>&1 || true
+    else
+      # `pnpm setup` rewrites shell rc files, which chezmoi owns on Linux; the
+      # zsh template already exports PNPM_HOME and puts it on PATH.
+      PNPM_HOME="${PNPM_HOME:-${HOME}/.local/share/pnpm}"
+      mkdir -p "${PNPM_HOME}" 2>/dev/null || warn "Could not create PNPM_HOME at ${PNPM_HOME}"
+    fi
   fi
-  [[ -d "${PNPM_HOME}" ]] || mkdir -p "${PNPM_HOME}" 2>/dev/null ||
-    warn "Could not create PNPM_HOME at ${PNPM_HOME}"
 }
 
 ensure_nvm_dirs() {
