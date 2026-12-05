@@ -2,6 +2,8 @@
   type = "git-repo"
   url = "https://github.com/RyanJamesCaldwell/wt.git"
   refreshPeriod = "168h"
+  [".config/wt".clone]
+    args = ["--depth", "1", "--single-branch"]
   [".config/wt".pull]
     args = ["--ff-only"]
 
@@ -11,7 +13,7 @@
   url = "https://github.com/RyanJamesCaldwell/agent-skills.git"
   refreshPeriod = "1ns"
   [".local/share/agent-skills".clone]
-    args = ["--branch", "main", "--single-branch"]
+    args = ["--branch", "main", "--single-branch", "--depth", "1"]
   [".local/share/agent-skills".pull]
     args = ["--ff-only", "origin", "main"]
 {{ end }}

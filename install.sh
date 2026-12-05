@@ -16,6 +16,10 @@ LINUX_PKG_MANAGER=""
 SUDO=""
 MINIMAL="${DOTFILES_MINIMAL:-0}"
 
+PARALLEL_PIDS=()
+PARALLEL_NAMES=()
+PARALLEL_REQUIRED=()
+
 if [[ -f "${SCRIPT_DIR}/Brewfile" ]]; then
   BREWFILE="${SCRIPT_DIR}/Brewfile"
 elif [[ -f "${CHEZMOI_SOURCE_DIR}/Brewfile" ]]; then
@@ -54,8 +58,56 @@ try_run() {
   return 0
 }
 
+spawn_job() {
+  local required="$1" name="$2"
+  shift 2
+  (
+    set -e
+    "$@"
+  ) &
+  PARALLEL_PIDS+=("$!")
+  PARALLEL_NAMES+=("$name")
+  PARALLEL_REQUIRED+=("$required")
+}
+
+wait_for_jobs() {
+  (( ${#PARALLEL_PIDS[@]} == 0 )) && return 0
+  local i rc failed=0
+  for i in "${!PARALLEL_PIDS[@]}"; do
+    rc=0
+    wait "${PARALLEL_PIDS[$i]}" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+      if [[ "${PARALLEL_REQUIRED[$i]}" == "1" ]]; then
+        warn "Required step failed: ${PARALLEL_NAMES[$i]}"
+        failed=1
+      else
+        warn "Optional step failed: ${PARALLEL_NAMES[$i]}"
+      fi
+    fi
+  done
+  PARALLEL_PIDS=()
+  PARALLEL_NAMES=()
+  PARALLEL_REQUIRED=()
+  return "$failed"
+}
+
 command_exists() {
   command -v "$1" >/dev/null 2>&1
+}
+
+curl_fast() {
+  curl -fsSL --connect-timeout 15 --retry 2 --retry-delay 1 "$@"
+}
+
+# Install a single binary via same-filesystem atomic rename so concurrent or
+# interrupted runs never leave a partially written executable.
+atomic_install_bin() {
+  local src="$1" bin_name="$2"
+  mkdir -p "$LOCAL_BIN" || return 1
+  local stage="${LOCAL_BIN}/.${bin_name}.$$.${RANDOM}.tmp"
+  cp "$src" "$stage" || { rm -f "$stage"; return 1; }
+  chmod 0755 "$stage" || { rm -f "$stage"; return 1; }
+  mv -f "$stage" "${LOCAL_BIN}/${bin_name}" || { rm -f "$stage"; return 1; }
 }
 
 version_at_least() {
@@ -70,6 +122,10 @@ version_at_least() {
 
 is_minimal() {
   [[ "$MINIMAL" == "1" ]]
+}
+
+is_local_dotfiles_checkout() {
+  [[ -e "${SCRIPT_DIR}/.git" && -f "${SCRIPT_DIR}/dot_zshrc.tmpl" ]]
 }
 
 usage() {
@@ -102,6 +158,34 @@ detect_os() {
 # macOS
 # ---------------------------------------------------------------------------
 
+MACOS_MINIMAL_FORMULAE=(
+  bat
+  chezmoi
+  curl
+  eza
+  fd
+  fzf
+  gh
+  git
+  git-delta
+  jq
+  lazygit
+  neovim
+  ripgrep
+  starship
+  terminal-notifier
+  tree-sitter-cli
+  zoxide
+  zsh-autosuggestions
+  zsh-syntax-highlighting
+)
+
+MACOS_EXTRA_FORMULAE=(
+  starship
+  pnpm
+  nvm
+)
+
 ensure_command_line_tools() {
   if command_exists xcode-select && ! xcode-select -p >/dev/null 2>&1; then
     log "Installing Xcode Command Line Tools (interactive prompt expected)..."
@@ -115,51 +199,112 @@ ensure_command_line_tools() {
 ensure_homebrew() {
   if ! command_exists brew; then
     log "Installing Homebrew..."
-    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    NONINTERACTIVE=1 /bin/bash -c "$(curl_fast https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
     if [[ -x /opt/homebrew/bin/brew ]]; then
       export PATH="/opt/homebrew/bin:${PATH}"
+    elif [[ -x /usr/local/bin/brew ]]; then
+      export PATH="/usr/local/bin:${PATH}"
     fi
   fi
 }
 
-ensure_brew_formula() {
-  local formula="$1"
-  if ! brew list --formula "$formula" >/dev/null 2>&1; then
-    run brew install "$formula"
+brew_prefix() {
+  if [[ -n "${HOMEBREW_PREFIX:-}" && -d "${HOMEBREW_PREFIX}/Cellar" ]]; then
+    printf '%s\n' "$HOMEBREW_PREFIX"
+  elif [[ -d /opt/homebrew/Cellar ]]; then
+    printf '/opt/homebrew\n'
+  elif [[ -d /usr/local/Cellar ]]; then
+    printf '/usr/local\n'
+  elif command_exists brew; then
+    brew --prefix 2>/dev/null || true
   fi
 }
 
-ensure_brew_cask() {
-  local cask="$1"
-  if ! brew list --cask "$cask" >/dev/null 2>&1; then
-    run brew install --cask "$cask"
+brew_formula_installed() {
+  local prefix="$1" name="${2##*/}"
+  [[ -n "$prefix" && ( -d "${prefix}/Cellar/${name}" || -d "${prefix}/opt/${name}" ) ]]
+}
+
+ensure_brew_source_repo() {
+  if [[ -z "$BREWFILE" && ! -d "$CHEZMOI_SOURCE_DIR" ]] && command_exists git; then
+    log "Cloning dotfiles repository for Brewfile..."
+    mkdir -p "$(dirname "$CHEZMOI_SOURCE_DIR")"
+    local tmp_repo
+    tmp_repo="$(mktemp -d "$(dirname "$CHEZMOI_SOURCE_DIR")/.chezmoi.XXXXXX")"
+    if git clone --depth=1 --single-branch --quiet "$REPO_URL" "$tmp_repo"; then
+      mv "$tmp_repo" "$CHEZMOI_SOURCE_DIR"
+      if [[ -f "${CHEZMOI_SOURCE_DIR}/Brewfile" ]]; then
+        BREWFILE="${CHEZMOI_SOURCE_DIR}/Brewfile"
+      fi
+    else
+      rm -rf "$tmp_repo"
+    fi
   fi
 }
 
 ensure_fzf_shell_bindings() {
-  local fzf_prefix
-  fzf_prefix="$(brew --prefix fzf 2>/dev/null || true)"
+  [[ -f "${HOME}/.fzf.zsh" ]] && return 0
+  local prefix fzf_prefix
+  prefix="$(brew_prefix)"
+  if [[ -n "$prefix" && -x "${prefix}/opt/fzf/install" ]]; then
+    fzf_prefix="${prefix}/opt/fzf"
+  else
+    fzf_prefix="$(brew --prefix fzf 2>/dev/null || true)"
+  fi
   if [[ -n "$fzf_prefix" && -x "${fzf_prefix}/install" ]]; then
     RUNZSH=no "${fzf_prefix}/install" --key-bindings --completion --no-update-rc >/dev/null
   fi
 }
 
 install_macos_packages() {
+  export HOMEBREW_NO_AUTO_UPDATE=1
+  export HOMEBREW_NO_ENV_HINTS=1
+  export HOMEBREW_NO_INSTALL_CLEANUP=1
+  export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+
   ensure_command_line_tools
   ensure_homebrew
-  run brew update
+
+  if [[ ! -f "${HOME}/.oh-my-zsh/oh-my-zsh.sh" ]] && command_exists git; then
+    spawn_job 1 "oh-my-zsh" ensure_oh_my_zsh
+  fi
+
+  local prefix
+  prefix="$(brew_prefix)"
+
+  if is_minimal; then
+    local -a missing_minimal=()
+    local formula
+    for formula in "${MACOS_MINIMAL_FORMULAE[@]}"; do
+      brew_formula_installed "$prefix" "$formula" || missing_minimal+=("$formula")
+    done
+    if (( ${#missing_minimal[@]} > 0 )); then
+      run brew install "${missing_minimal[@]}"
+    fi
+    ensure_fzf_shell_bindings
+    wait_for_jobs
+    return 0
+  fi
+
+  ensure_brew_source_repo
 
   if [[ -n "$BREWFILE" ]]; then
-    run brew bundle --file "$BREWFILE"
+    run brew bundle install --no-upgrade --file "$BREWFILE"
   else
     warn "No Brewfile found; skipping brew bundle step."
   fi
 
-  ensure_brew_formula starship
-  ensure_brew_formula pnpm
-  ensure_brew_formula nvm
-  ensure_brew_cask wezterm
+  local -a missing_extra=()
+  local formula
+  for formula in "${MACOS_EXTRA_FORMULAE[@]}"; do
+    brew_formula_installed "$prefix" "$formula" || missing_extra+=("$formula")
+  done
+  if (( ${#missing_extra[@]} > 0 )); then
+    run brew install "${missing_extra[@]}"
+  fi
+
   ensure_fzf_shell_bindings
+  wait_for_jobs
 }
 
 # ---------------------------------------------------------------------------
@@ -175,15 +320,15 @@ install_macos_packages() {
 #   bat                     apt `bat` (binary is batcat, shimmed to bat)
 #   btop                    apt `btop` (extras)
 #   chafa                   apt `chafa` (extras)
-#   chezmoi                 get.chezmoi.io installer
+#   chezmoi                 GitHub release binary (fallback: get.chezmoi.io)
 #   coreutils               built in
 #   curl                    apt `curl`
-#   eza                     apt `eza`, else GitHub release binary
+#   eza                     GitHub release binary
 #   fd                      apt `fd-find` (binary is fdfind, shimmed to fd)
 #   fzf                     apt `fzf`, upgraded from GitHub when too old
-#   gh                      apt `gh`, else GitHub release binary
+#   gh                      GitHub release binary
 #   git                     apt `git`
-#   git-delta               apt `git-delta`, else GitHub release binary
+#   git-delta               GitHub release binary
 #   glow                    GitHub release binary (extras)
 #   imagemagick             apt `imagemagick` (extras)
 #   jq                      apt `jq`
@@ -202,7 +347,7 @@ install_macos_packages() {
 #   zsh-syntax-highlighting apt `zsh-syntax-highlighting`
 #   bun                     GitHub release binary (extras)
 #   stripe-cli              unavailable by default (extras)
-#   zoxide                  apt `zoxide`, else official installer
+#   zoxide                  official installer
 #   1password               unavailable (macOS only)
 #   1password-cli           unavailable by default (extras, 1Password repo)
 #   boring-notch            unavailable (macOS only)
@@ -222,7 +367,7 @@ install_macos_packages() {
 # Installed on both platforms but not listed in the Brewfile:
 #   nvm                     nvm-sh install.sh with PROFILE=/dev/null (extras)
 #   pnpm                    GitHub release tarball (extras)
-#   starship                starship.rs installer
+#   starship                GitHub release tarball (fallback: starship.rs)
 # ---------------------------------------------------------------------------
 
 LINUX_CORE_APT_PACKAGES=(
@@ -244,15 +389,6 @@ LINUX_CORE_APT_PACKAGES=(
   zsh
   zsh-autosuggestions
   zsh-syntax-highlighting
-)
-
-# Present in some releases only; installed individually so one miss does not
-# fail the whole transaction.
-LINUX_CORE_APT_OPTIONAL_PACKAGES=(
-  eza
-  gh
-  git-delta
-  zoxide
 )
 
 LINUX_EXTRA_APT_PACKAGES=(
@@ -310,24 +446,95 @@ apt_get() {
   fi
 }
 
+# Print the subset of requested package names that are not yet installed, using
+# a single dpkg-query call (~5ms) so re-runs skip apt-get completely.
+apt_missing_packages() {
+  (( $# == 0 )) && return 0
+  local installed
+  installed="$(dpkg-query -W -f='${Package}\t${Status}\n' "$@" 2>/dev/null |
+    awk -F'\t' '$2 == "install ok installed" { print $1 }' || true)"
+
+  local pkg
+  for pkg in "$@"; do
+    if ! printf '%s\n' "$installed" | grep -qxF "$pkg"; then
+      printf '%s\n' "$pkg"
+    fi
+  done
+}
+
+# Print the subset of requested package names that have an apt candidate in a
+# single apt-cache policy invocation instead of looping apt-get install.
+apt_available_packages() {
+  (( $# == 0 )) && return 0
+  LC_ALL=C apt-cache policy "$@" 2>/dev/null | awk '
+    /^[^[:space:]].*:$/ { pkg = substr($0, 1, length($0) - 1) }
+    /^[[:space:]]*Candidate:[[:space:]]+/ {
+      cand = $2
+      if (pkg != "" && cand != "(none)" && cand != "") print pkg
+    }
+  '
+}
+
 ensure_apt_packages() {
   [[ "$LINUX_PKG_MANAGER" == "apt" ]] || return 0
 
-  run apt_get update -y
-  run apt_get install -y --no-install-recommends "${LINUX_CORE_APT_PACKAGES[@]}"
+  local -a missing_core=()
+  local pkg
+  while IFS= read -r pkg; do
+    [[ -n "$pkg" ]] && missing_core+=("$pkg")
+  done < <(apt_missing_packages "${LINUX_CORE_APT_PACKAGES[@]}")
 
-  local package
-  for package in "${LINUX_CORE_APT_OPTIONAL_PACKAGES[@]}"; do
-    apt_get install -y --no-install-recommends "$package" >/dev/null 2>&1 ||
-      warn "apt package '$package' is unavailable on this release; using a fallback."
-  done
+  local -a missing_extra=()
+  if ! is_minimal; then
+    while IFS= read -r pkg; do
+      [[ -n "$pkg" ]] && missing_extra+=("$pkg")
+    done < <(apt_missing_packages "${LINUX_EXTRA_APT_PACKAGES[@]}")
+  fi
 
-  is_minimal && return 0
+  if (( ${#missing_core[@]} == 0 && ${#missing_extra[@]} == 0 )); then
+    return 0
+  fi
 
-  for package in "${LINUX_EXTRA_APT_PACKAGES[@]}"; do
-    apt_get install -y --no-install-recommends "$package" >/dev/null 2>&1 ||
-      warn "apt package '$package' is unavailable on this release; skipping."
-  done
+  # On repeat full-mode runs, skip `apt-get update` if apt lists are already
+  # populated and none of the remaining optional packages exist on this release.
+  if (( ${#missing_core[@]} == 0 && ${#missing_extra[@]} > 0 )); then
+    if [[ -n "$(apt_available_packages "${LINUX_CORE_APT_PACKAGES[0]}" || true)" ]]; then
+      local precheck_extra
+      precheck_extra="$(apt_available_packages "${missing_extra[@]}" || true)"
+      if [[ -z "$precheck_extra" ]]; then
+        for pkg in "${missing_extra[@]}"; do
+          warn "apt package '$pkg' is unavailable on this release; skipping."
+        done
+        return 0
+      fi
+    fi
+  fi
+
+  run apt_get update -qq -o Acquire::Languages=none || return $?
+
+  local -a to_install=()
+  if (( ${#missing_core[@]} > 0 )); then
+    to_install+=("${missing_core[@]}")
+  fi
+
+  if (( ${#missing_extra[@]} > 0 )); then
+    local available_extra
+    available_extra="$(apt_available_packages "${missing_extra[@]}" || true)"
+    for pkg in "${missing_extra[@]}"; do
+      if printf '%s\n' "$available_extra" | grep -qxF "$pkg"; then
+        to_install+=("$pkg")
+      else
+        warn "apt package '$pkg' is unavailable on this release; skipping."
+      fi
+    done
+  fi
+
+  (( ${#to_install[@]} == 0 )) && return 0
+
+  run apt_get install -y -qq --no-install-recommends \
+    -o Dpkg::Options::=--force-unsafe-io \
+    -o Acquire::Retries=2 \
+    "${to_install[@]}"
 }
 
 # Debian renames a couple of binaries to avoid collisions; restore the names the
@@ -353,7 +560,7 @@ linux_arch() {
 # Resolve the newest release tag without spending GitHub API rate limit.
 github_latest_tag() {
   local repo="$1" effective_url
-  effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  effective_url="$(curl_fast -I -o /dev/null -w '%{url_effective}' \
     "https://github.com/${repo}/releases/latest" 2>/dev/null)" || return 1
   local tag="${effective_url##*/}"
   [[ -n "$tag" && "$tag" != "latest" ]] || return 1
@@ -362,19 +569,25 @@ github_latest_tag() {
 
 # install_github_archive <repo> <asset-template> <binary-path-template> <bin-name>
 # Templates may use {tag} (e.g. v0.44.1), {version} (0.44.1) and {arch}.
+# When neither {tag} nor {version} appears, downloads directly from
+# /releases/latest/download/ to save an HTTP redirect round-trip.
 install_github_archive() {
   local repo="$1" asset_template="$2" binary_template="$3" bin_name="$4"
-  local arch tag version asset binary_path tmp_dir url
+  local arch tag="" version="" asset binary_path tmp_dir url
 
   arch="$(linux_arch)" || {
     warn "Unsupported architecture $(uname -m) for ${bin_name}."
     return 1
   }
-  tag="$(github_latest_tag "$repo")" || {
-    warn "Could not resolve the latest ${repo} release."
-    return 1
-  }
-  version="${tag#v}"
+
+  if [[ "$asset_template" == *'{tag}'* || "$asset_template" == *'{version}'* || \
+        "$binary_template" == *'{tag}'* || "$binary_template" == *'{version}'* ]]; then
+    tag="$(github_latest_tag "$repo")" || {
+      warn "Could not resolve the latest ${repo} release."
+      return 1
+    }
+    version="${tag#v}"
+  fi
 
   asset="${asset_template//\{tag\}/$tag}"
   asset="${asset//\{version\}/$version}"
@@ -384,43 +597,91 @@ install_github_archive() {
   binary_path="${binary_path//\{version\}/$version}"
   binary_path="${binary_path//\{arch\}/$arch}"
 
-  url="https://github.com/${repo}/releases/download/${tag}/${asset}"
+  if [[ -n "$tag" ]]; then
+    url="https://github.com/${repo}/releases/download/${tag}/${asset}"
+  else
+    url="https://github.com/${repo}/releases/latest/download/${asset}"
+  fi
+
   tmp_dir="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp_dir'" RETURN
+  local rc=0
 
-  log "Downloading ${repo} ${tag} (${asset})"
-  curl -fsSL "$url" -o "${tmp_dir}/${asset}" || {
-    warn "Download failed: ${url}"
-    return 1
-  }
-
+  log "Downloading ${repo} ${tag:-latest} (${asset})"
   case "$asset" in
-    *.tar.gz | *.tgz) tar -xzf "${tmp_dir}/${asset}" -C "$tmp_dir" || return 1 ;;
-    *.zip) unzip -qo "${tmp_dir}/${asset}" -d "$tmp_dir" || return 1 ;;
+    *.tar.gz | *.tgz)
+      curl_fast "$url" | tar -xz -C "$tmp_dir" || rc=$?
+      ;;
+    *.zip)
+      if curl_fast "$url" -o "${tmp_dir}/${asset}"; then
+        unzip -qo "${tmp_dir}/${asset}" -d "$tmp_dir" || rc=$?
+      else
+        rc=1
+      fi
+      ;;
     *)
       warn "Unsupported archive format for ${asset}."
-      return 1
+      rc=1
       ;;
   esac
 
-  if [[ ! -f "${tmp_dir}/${binary_path}" ]]; then
-    warn "Expected ${binary_path} inside ${asset} but it was not found."
+  if [[ $rc -ne 0 ]]; then
+    warn "Download or extraction failed: ${url}"
+    rm -rf "$tmp_dir"
     return 1
   fi
 
-  mkdir -p "$LOCAL_BIN" || return 1
-  install -m 0755 "${tmp_dir}/${binary_path}" "${LOCAL_BIN}/${bin_name}" || return 1
-  log "Installed ${bin_name} ${tag} to ${LOCAL_BIN}"
+  if [[ ! -f "${tmp_dir}/${binary_path}" ]]; then
+    warn "Expected ${binary_path} inside ${asset} but it was not found."
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  atomic_install_bin "${tmp_dir}/${binary_path}" "$bin_name" || rc=$?
+  rm -rf "$tmp_dir"
+  [[ $rc -eq 0 ]] || return 1
+  log "Installed ${bin_name} ${tag:-latest} to ${LOCAL_BIN}"
+}
+
+neovim_version_ok() {
+  command_exists nvim || return 1
+  local first_line=""
+  IFS= read -r first_line < <(nvim --version 2>/dev/null) || true
+  [[ "$first_line" =~ ^NVIM[[:space:]]v([0-9]+\.[0-9]+\.[0-9]+) ]] || return 1
+  version_at_least "${BASH_REMATCH[1]}" 0 12 0
+}
+
+tree_sitter_version_ok() {
+  command_exists tree-sitter || return 1
+  local first_line=""
+  IFS= read -r first_line < <(tree-sitter --version 2>/dev/null) || true
+  [[ "$first_line" =~ tree-sitter[[:space:]]([0-9]+\.[0-9]+\.[0-9]+) ]] || return 1
+  version_at_least "${BASH_REMATCH[1]}" 0 26 1
 }
 
 ensure_linux_chezmoi() {
   command_exists chezmoi && return 0
   log "Installing chezmoi..."
   mkdir -p "$LOCAL_BIN"
-  # Piped rather than `sh -c "$(curl ...)"` so that a failed download is not
-  # silently turned into an empty, successful script.
-  curl -fsLS get.chezmoi.io | sh -s -- -b "$LOCAL_BIN"
+
+  local arch=""
+  arch="$(linux_arch 2>/dev/null || true)"
+  if [[ "$arch" == "x86_64" ]]; then
+    local stage="${LOCAL_BIN}/.chezmoi.$$.${RANDOM}.tmp"
+    if curl_fast "https://github.com/twpayne/chezmoi/releases/latest/download/chezmoi-linux-amd64" -o "$stage" &&
+       chmod 0755 "$stage" && mv -f "$stage" "${LOCAL_BIN}/chezmoi"; then
+      log "Installed chezmoi latest to ${LOCAL_BIN}"
+      return 0
+    fi
+    rm -f "$stage"
+  elif [[ "$arch" == "aarch64" ]]; then
+    if install_github_archive twpayne/chezmoi \
+      'chezmoi_{version}_linux_arm64.tar.gz' 'chezmoi' chezmoi; then
+      return 0
+    fi
+  fi
+
+  # Fallback to the official installer if direct release layout changes.
+  curl_fast https://get.chezmoi.io | sh -s -- -b "$LOCAL_BIN"
   hash -r 2>/dev/null || true
   command_exists chezmoi || {
     warn "chezmoi is still not on PATH after installation."
@@ -430,9 +691,13 @@ ensure_linux_chezmoi() {
 
 ensure_linux_starship() {
   command_exists starship && return 0
-  log "Installing starship..."
+  if install_github_archive starship/starship \
+    'starship-{arch}-unknown-linux-musl.tar.gz' 'starship' starship; then
+    return 0
+  fi
+  log "Installing starship via fallback installer..."
   mkdir -p "$LOCAL_BIN"
-  curl -fsSL https://starship.rs/install.sh | sh -s -- --yes --bin-dir "$LOCAL_BIN"
+  curl_fast https://starship.rs/install.sh | sh -s -- --yes --bin-dir "$LOCAL_BIN"
 }
 
 ensure_linux_zoxide() {
@@ -441,7 +706,7 @@ ensure_linux_zoxide() {
   fi
   log "Installing zoxide..."
   mkdir -p "$LOCAL_BIN"
-  curl -fsSL https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh |
+  curl_fast https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh |
     sh -s -- --bin-dir "$LOCAL_BIN"
 }
 
@@ -467,7 +732,9 @@ ensure_linux_lazygit() {
     *) return 1 ;;
   esac
   install_github_archive jesseduffield/lazygit \
-    "lazygit_{version}_Linux_${asset_arch}.tar.gz" 'lazygit' lazygit
+    "lazygit_{version}_linux_${asset_arch}.tar.gz" 'lazygit' lazygit ||
+    install_github_archive jesseduffield/lazygit \
+      "lazygit_{version}_Linux_${asset_arch}.tar.gz" 'lazygit' lazygit
 }
 
 ensure_linux_gh() {
@@ -500,16 +767,9 @@ ensure_linux_fzf() {
 
 # Ubuntu/Debian neovim packages lag well behind what this Neovim config needs.
 ensure_linux_neovim() {
-  local current_version=""
-  if command_exists nvim; then
-    current_version="$(nvim --version 2>/dev/null |
-      sed -n '1s/^NVIM v\([0-9][0-9.]*\).*$/\1/p' || true)"
-  fi
-  if version_at_least "$current_version" 0 12 0; then
-    return 0
-  fi
+  neovim_version_ok && return 0
 
-  local arch asset tag tmp_dir target
+  local arch asset share_dir tmp_dir target old_target
   case "$(uname -m)" in
     x86_64 | amd64) arch="x86_64" ;;
     aarch64 | arm64) arch="arm64" ;;
@@ -519,26 +779,23 @@ ensure_linux_neovim() {
       ;;
   esac
 
-  tag="$(github_latest_tag neovim/neovim)" || {
-    warn "Could not resolve the latest Neovim release."
-    return 1
-  }
+  share_dir="${HOME}/.local/share"
+  mkdir -p "$share_dir" "$LOCAL_BIN" || return 1
 
-  tmp_dir="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp_dir'" RETURN
-
-  local downloaded="" candidates=("nvim-linux-${arch}.tar.gz")
+  local downloaded=""
+  local -a candidates=("nvim-linux-${arch}.tar.gz")
   # `nvim-linux64.tar.gz` is the legacy x86_64-only asset name.
   [[ "$arch" == "x86_64" ]] && candidates+=("nvim-linux64.tar.gz")
 
   for asset in "${candidates[@]}"; do
-    log "Downloading Neovim ${tag} (${asset})"
-    if curl -fsSL "https://github.com/neovim/neovim/releases/download/${tag}/${asset}" \
-      -o "${tmp_dir}/nvim.tar.gz"; then
+    tmp_dir="$(mktemp -d "${share_dir}/.nvim-release.XXXXXX")" || return 1
+    log "Downloading Neovim latest (${asset})"
+    if curl_fast "https://github.com/neovim/neovim/releases/latest/download/${asset}" |
+       tar -xz -C "$tmp_dir"; then
       downloaded="$asset"
       break
     fi
+    rm -rf "$tmp_dir"
   done
 
   if [[ -z "$downloaded" ]]; then
@@ -546,32 +803,29 @@ ensure_linux_neovim() {
     return 1
   fi
 
-  tar -xzf "${tmp_dir}/nvim.tar.gz" -C "$tmp_dir" || return 1
   local extracted
   extracted="$(find "$tmp_dir" -maxdepth 1 -type d -name 'nvim-*' | head -n1)"
-  [[ -n "$extracted" ]] || {
+  if [[ -z "$extracted" ]]; then
     warn "Unexpected Neovim archive layout."
+    rm -rf "$tmp_dir"
     return 1
-  }
+  fi
 
-  target="${HOME}/.local/share/nvim-release"
-  rm -rf "$target"
-  mkdir -p "$(dirname "$target")" || return 1
-  mv "$extracted" "$target" || return 1
-  mkdir -p "$LOCAL_BIN" || return 1
+  target="${share_dir}/nvim-release"
+  old_target="${share_dir}/.nvim-release.old.$$.${RANDOM}"
+  [[ -e "$target" ]] && mv "$target" "$old_target"
+  if ! mv "$extracted" "$target"; then
+    [[ -e "$old_target" ]] && mv "$old_target" "$target"
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  rm -rf "$old_target" "$tmp_dir"
   ln -sf "${target}/bin/nvim" "${LOCAL_BIN}/nvim" || return 1
-  log "Installed Neovim ${tag} to ${target}"
+  log "Installed Neovim to ${target}"
 }
 
 ensure_linux_tree_sitter() {
-  local current_version=""
-  if command_exists tree-sitter; then
-    current_version="$(tree-sitter --version 2>/dev/null |
-      sed -n 's/^tree-sitter \([0-9][0-9.]*\).*$/\1/p' || true)"
-  fi
-  if version_at_least "$current_version" 0 26 1; then
-    return 0
-  fi
+  tree_sitter_version_ok && return 0
 
   local asset_arch
   case "$(linux_arch)" in
@@ -579,8 +833,26 @@ ensure_linux_tree_sitter() {
     aarch64) asset_arch="arm64" ;;
     *) return 1 ;;
   esac
-  install_github_archive tree-sitter/tree-sitter \
-    "tree-sitter-cli-linux-${asset_arch}.zip" 'tree-sitter' tree-sitter
+
+  # Prefer the single .gz binary: streams directly with built-in gzip and needs
+  # no unzip package, allowing parallel download before apt-get completes.
+  local stage="${LOCAL_BIN}/.tree-sitter.$$.${RANDOM}.tmp"
+  mkdir -p "$LOCAL_BIN" || return 1
+  log "Downloading tree-sitter/tree-sitter latest (tree-sitter-linux-${asset_arch}.gz)"
+  if curl_fast "https://github.com/tree-sitter/tree-sitter/releases/latest/download/tree-sitter-linux-${asset_arch}.gz" |
+     gzip -dc > "$stage" && [[ -s "$stage" ]] && chmod 0755 "$stage" &&
+     mv -f "$stage" "${LOCAL_BIN}/tree-sitter"; then
+    log "Installed tree-sitter latest to ${LOCAL_BIN}"
+    return 0
+  fi
+  rm -f "$stage"
+
+  if command_exists unzip; then
+    install_github_archive tree-sitter/tree-sitter \
+      "tree-sitter-cli-linux-${asset_arch}.zip" 'tree-sitter' tree-sitter
+  else
+    return 1
+  fi
 }
 
 ensure_linux_glow() {
@@ -625,33 +897,40 @@ ensure_linux_bun() {
 ensure_linux_pnpm() {
   command_exists pnpm && return 0
 
-  local asset_arch tag tmp_dir target pnpm_home
+  local asset_arch share_dir tmp_dir target old_target pnpm_home
   case "$(linux_arch)" in
     x86_64) asset_arch="x64" ;;
     aarch64) asset_arch="arm64" ;;
     *) return 1 ;;
   esac
-  tag="$(github_latest_tag pnpm/pnpm)" || return 1
 
-  tmp_dir="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp_dir'" RETURN
+  share_dir="${HOME}/.local/share"
+  mkdir -p "$share_dir" "$LOCAL_BIN" || return 1
+  tmp_dir="$(mktemp -d "${share_dir}/.pnpm-dist.XXXXXX")"
 
-  log "Downloading pnpm ${tag} (pnpm-linux-${asset_arch}.tar.gz)"
-  curl -fsSL "https://github.com/pnpm/pnpm/releases/download/${tag}/pnpm-linux-${asset_arch}.tar.gz" \
-    -o "${tmp_dir}/pnpm.tar.gz" || return 1
+  log "Downloading pnpm latest (pnpm-linux-${asset_arch}.tar.gz)"
+  if ! curl_fast "https://github.com/pnpm/pnpm/releases/latest/download/pnpm-linux-${asset_arch}.tar.gz" |
+       tar -xz -C "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  chmod +x "${tmp_dir}/pnpm" || { rm -rf "$tmp_dir"; return 1; }
 
-  target="${HOME}/.local/share/pnpm-dist"
-  rm -rf "$target"
-  mkdir -p "$target" || return 1
-  tar -xzf "${tmp_dir}/pnpm.tar.gz" -C "$target" || return 1
-  chmod +x "${target}/pnpm" || return 1
+  target="${share_dir}/pnpm-dist"
+  old_target="${share_dir}/.pnpm-dist.old.$$.${RANDOM}"
+  [[ -e "$target" ]] && mv "$target" "$old_target"
+  if ! mv "$tmp_dir" "$target"; then
+    [[ -e "$old_target" ]] && mv "$old_target" "$target"
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  rm -rf "$old_target"
 
-  pnpm_home="${HOME}/.local/share/pnpm"
-  mkdir -p "$pnpm_home" "$LOCAL_BIN" || return 1
+  pnpm_home="${share_dir}/pnpm"
+  mkdir -p "$pnpm_home" || return 1
   ln -sf "${target}/pnpm" "${pnpm_home}/pnpm" || return 1
   ln -sf "${target}/pnpm" "${LOCAL_BIN}/pnpm" || return 1
-  log "Installed pnpm ${tag} to ${target}"
+  log "Installed pnpm to ${target}"
 }
 
 # PROFILE=/dev/null keeps the installer from editing the managed ~/.zshrc.
@@ -660,15 +939,13 @@ ensure_linux_nvm() {
   log "Installing nvm..."
   local tag
   tag="$(github_latest_tag nvm-sh/nvm)" || return 1
-  curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${tag}/install.sh" |
+  curl_fast "https://raw.githubusercontent.com/nvm-sh/nvm/${tag}/install.sh" |
     PROFILE=/dev/null bash
 }
 
-ensure_linux_wezterm() {
-  command_exists wezterm && return 0
-  [[ "$LINUX_PKG_MANAGER" == "apt" ]] || return 0
-
-  local tag tmp_dir distro_id version_id arch_suffix
+download_linux_wezterm_deb() {
+  local out_dir="$1"
+  local tag distro_id version_id arch_suffix
   tag="$(github_latest_tag wez/wezterm)" || return 1
 
   distro_id="$( (. /etc/os-release 2>/dev/null && printf '%s\n' "${ID:-}") || true)"
@@ -692,14 +969,10 @@ ensure_linux_wezterm() {
       ;;
   esac
 
-  tmp_dir="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp_dir'" RETURN
-
   local candidate downloaded=""
   for candidate in "${candidates[@]}"; do
-    if curl -fsSL "https://github.com/wez/wezterm/releases/download/${tag}/wezterm-${tag}.${candidate}.deb" \
-      -o "${tmp_dir}/wezterm.deb"; then
+    if curl_fast "https://github.com/wez/wezterm/releases/download/${tag}/wezterm-${tag}.${candidate}.deb" \
+      -o "${out_dir}/wezterm.deb"; then
       downloaded="$candidate"
       break
     fi
@@ -714,26 +987,57 @@ ensure_linux_wezterm() {
     warn "WezTerm publishes no build for ${distro_id:-linux} ${version_id:-?} on $(uname -m); installing the ${downloaded} package instead."
   fi
 
-  log "Installing WezTerm ${tag} (${downloaded})"
-  apt_get install -y "${tmp_dir}/wezterm.deb"
+  log "Downloaded WezTerm ${tag} (${downloaded})"
 }
 
 ensure_linux_nerd_font() {
   local font_dir="${HOME}/.local/share/fonts"
   [[ -d "${font_dir}/JetBrainsMono" ]] && return 0
 
-  local tag tmp_dir
-  tag="$(github_latest_tag ryanoasis/nerd-fonts)" || return 1
+  mkdir -p "$font_dir" || return 1
+  local tmp_dir stage_dir
   tmp_dir="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp_dir'" RETURN
+  stage_dir="$(mktemp -d "${font_dir}/.JetBrainsMono.XXXXXX")"
 
-  curl -fsSL "https://github.com/ryanoasis/nerd-fonts/releases/download/${tag}/JetBrainsMono.zip" \
-    -o "${tmp_dir}/JetBrainsMono.zip" || return 1
-  mkdir -p "${font_dir}/JetBrainsMono" || return 1
-  unzip -qo "${tmp_dir}/JetBrainsMono.zip" -d "${font_dir}/JetBrainsMono" || return 1
-  command_exists fc-cache && fc-cache -f "${font_dir}" >/dev/null 2>&1
+  if ! curl_fast "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip" \
+       -o "${tmp_dir}/JetBrainsMono.zip" ||
+     ! unzip -qo "${tmp_dir}/JetBrainsMono.zip" -d "$stage_dir"; then
+    rm -rf "$tmp_dir" "$stage_dir"
+    return 1
+  fi
+  rm -rf "$tmp_dir"
+
+  mv "$stage_dir" "${font_dir}/JetBrainsMono" || { rm -rf "$stage_dir"; return 1; }
+  command_exists fc-cache && fc-cache -f "${font_dir}" >/dev/null 2>&1 || true
   log "Installed JetBrainsMono Nerd Font"
+}
+
+launch_linux_core_stream_jobs() {
+  command_exists chezmoi || spawn_job 1 "chezmoi" ensure_linux_chezmoi
+  command_exists starship || spawn_job 1 "starship" ensure_linux_starship
+  neovim_version_ok || spawn_job 1 "neovim" ensure_linux_neovim
+  tree_sitter_version_ok || spawn_job 1 "tree-sitter" ensure_linux_tree_sitter
+  (command_exists zoxide && zoxide init --cmd cd zsh >/dev/null 2>&1) ||
+    spawn_job 0 "zoxide" ensure_linux_zoxide
+  command_exists eza || spawn_job 0 "eza" ensure_linux_eza
+  command_exists delta || spawn_job 0 "delta" ensure_linux_delta
+  command_exists lazygit || spawn_job 0 "lazygit" ensure_linux_lazygit
+  command_exists gh || spawn_job 0 "gh" ensure_linux_gh
+  (command_exists fzf && fzf --zsh >/dev/null 2>&1) ||
+    spawn_job 0 "fzf" ensure_linux_fzf
+}
+
+launch_linux_extra_stream_jobs() {
+  command_exists glow || spawn_job 0 "glow" ensure_linux_glow
+  command_exists asdf || spawn_job 0 "asdf" ensure_linux_asdf
+  command_exists pnpm || spawn_job 0 "pnpm" ensure_linux_pnpm
+  [[ -s "${NVM_DIR:-${HOME}/.nvm}/nvm.sh" ]] || spawn_job 0 "nvm" ensure_linux_nvm
+}
+
+launch_linux_extra_zip_jobs() {
+  command_exists bun || spawn_job 0 "bun" ensure_linux_bun
+  [[ -d "${HOME}/.local/share/fonts/JetBrainsMono" ]] ||
+    spawn_job 0 "nerd-font" ensure_linux_nerd_font
 }
 
 install_linux_packages() {
@@ -741,37 +1045,76 @@ install_linux_packages() {
   detect_sudo
 
   export PATH="${LOCAL_BIN}:${PATH}"
+  mkdir -p "$LOCAL_BIN"
 
-  ensure_apt_packages
-  ensure_debian_binary_shims
+  local have_stream_tools=0
+  if command_exists curl && command_exists tar && command_exists gzip; then
+    have_stream_tools=1
+  fi
+  local have_git=0
+  command_exists git && have_git=1
+  local have_unzip=0
+  command_exists unzip && have_unzip=1
 
-  ensure_linux_chezmoi
-  ensure_linux_starship
-  ensure_linux_neovim
-  ensure_linux_tree_sitter
-  try_run ensure_linux_zoxide
-  try_run ensure_linux_eza
-  try_run ensure_linux_delta
-  try_run ensure_linux_lazygit
-  try_run ensure_linux_gh
-  try_run ensure_linux_fzf
+  local wezterm_deb_dir=""
 
-  # Newly installed binaries may shadow earlier lookups.
-  hash -r 2>/dev/null || true
-
-  if is_minimal; then
-    log "Minimal install: skipping optional Linux packages."
-    return 0
+  # Overlap network-bound binary downloads and oh-my-zsh clone with apt-get.
+  if [[ "$have_stream_tools" == "1" ]]; then
+    launch_linux_core_stream_jobs
+    if ! is_minimal; then
+      launch_linux_extra_stream_jobs
+      if [[ "$have_unzip" == "1" ]]; then
+        launch_linux_extra_zip_jobs
+      fi
+      if [[ "$LINUX_PKG_MANAGER" == "apt" ]] && ! command_exists wezterm; then
+        wezterm_deb_dir="$(mktemp -d)"
+        spawn_job 0 "wezterm-download" download_linux_wezterm_deb "$wezterm_deb_dir"
+      fi
+    fi
   fi
 
-  try_run ensure_linux_glow
-  try_run ensure_linux_asdf
-  try_run ensure_linux_bun
-  try_run ensure_linux_pnpm
-  try_run ensure_linux_nvm
-  try_run ensure_linux_wezterm
-  try_run ensure_linux_nerd_font
+  if [[ "$have_git" == "1" && ! -f "${HOME}/.oh-my-zsh/oh-my-zsh.sh" ]]; then
+    spawn_job 1 "oh-my-zsh" ensure_oh_my_zsh
+  fi
 
+  local apt_rc=0
+  ensure_apt_packages || apt_rc=$?
+  if [[ $apt_rc -ne 0 ]]; then
+    wait_for_jobs || true
+    [[ -n "$wezterm_deb_dir" ]] && rm -rf "$wezterm_deb_dir"
+    return "$apt_rc"
+  fi
+  ensure_debian_binary_shims
+
+  # For minimal base images that lacked curl/tar/gzip/git/unzip before apt-get.
+  if [[ "$have_stream_tools" == "0" ]]; then
+    launch_linux_core_stream_jobs
+    if ! is_minimal; then
+      launch_linux_extra_stream_jobs
+      launch_linux_extra_zip_jobs
+      if [[ "$LINUX_PKG_MANAGER" == "apt" ]] && ! command_exists wezterm; then
+        wezterm_deb_dir="$(mktemp -d)"
+        spawn_job 0 "wezterm-download" download_linux_wezterm_deb "$wezterm_deb_dir"
+      fi
+    fi
+  elif ! is_minimal && [[ "$have_unzip" == "0" ]]; then
+    launch_linux_extra_zip_jobs
+  fi
+
+  if [[ "$have_git" == "0" && ! -f "${HOME}/.oh-my-zsh/oh-my-zsh.sh" ]]; then
+    spawn_job 1 "oh-my-zsh" ensure_oh_my_zsh
+  fi
+
+  wait_for_jobs
+
+  if [[ -n "$wezterm_deb_dir" ]]; then
+    if [[ -f "${wezterm_deb_dir}/wezterm.deb" ]]; then
+      try_run apt_get install -y -qq -o Dpkg::Options::=--force-unsafe-io "${wezterm_deb_dir}/wezterm.deb"
+    fi
+    rm -rf "$wezterm_deb_dir"
+  fi
+
+  # Newly installed binaries may shadow earlier lookups.
   hash -r 2>/dev/null || true
 }
 
@@ -780,14 +1123,31 @@ install_linux_packages() {
 # ---------------------------------------------------------------------------
 
 ensure_oh_my_zsh() {
-  if [[ ! -d "${HOME}/.oh-my-zsh" ]]; then
-    log "Installing oh-my-zsh..."
-    # The settings have to be applied to bash (the interpreter) rather than to
-    # curl. ~/.zshrc is owned by chezmoi and the login shell is handled
-    # separately, so opt out of both.
-    curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh |
-      ZSH="${HOME}/.oh-my-zsh" RUNZSH=no KEEP_ZSHRC=yes CHSH=no bash
+  local target="${HOME}/.oh-my-zsh"
+  [[ -f "${target}/oh-my-zsh.sh" ]] && return 0
+  if [[ -e "$target" || -L "$target" ]]; then
+    warn "Existing ${target} is incomplete; leaving it unchanged."
+    return 1
   fi
+  log "Installing oh-my-zsh..."
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${HOME}/.oh-my-zsh.XXXXXX")"
+  if git clone --depth=1 --single-branch --branch=master --quiet \
+    -c core.eol=lf -c core.autocrlf=false \
+    -c fsck.zeroPaddedFilemode=ignore \
+    -c fetch.fsck.zeroPaddedFilemode=ignore \
+    -c receive.fsck.zeroPaddedFilemode=ignore \
+    https://github.com/ohmyzsh/ohmyzsh.git "$tmp_dir"; then
+    if [[ -e "$target" || -L "$target" ]]; then
+      warn "${target} appeared during installation; leaving it unchanged."
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+    mv "$tmp_dir" "$target" || { rm -rf "$tmp_dir"; return 1; }
+    return 0
+  fi
+  rm -rf "$tmp_dir"
+  return 1
 }
 
 report_login_shell() {
@@ -814,7 +1174,7 @@ ensure_pnpm_setup() {
 }
 
 ensure_nvm_dirs() {
-  mkdir -p "${HOME}/.nvm"
+  [[ -d "${HOME}/.nvm" ]] || mkdir -p "${HOME}/.nvm"
 }
 
 apply_chezmoi() {
@@ -823,23 +1183,35 @@ apply_chezmoi() {
     return 1
   fi
 
-  local source_path
+  local source_path=""
   source_path="$(chezmoi source-path 2>/dev/null || true)"
 
-  # `chezmoi source-path` reports the default location even when it has never
-  # been initialised, so the directory has to be checked as well.
-  if [[ -n "$source_path" && -d "$source_path" ]]; then
-    run chezmoi git pull -- --rebase || warn "chezmoi git pull failed; resolve manually."
-    run chezmoi apply --keep-going
+  # Running from a local dotfiles checkout: apply it directly without rebasing
+  # the user's working tree or re-running `chezmoi init` on subsequent runs.
+  if is_local_dotfiles_checkout; then
+    if [[ "$source_path" == "$SCRIPT_DIR" && -f "${HOME}/.config/chezmoi/chezmoi.yaml" ]]; then
+      run chezmoi apply --source="${SCRIPT_DIR}" --keep-going
+    else
+      run chezmoi init --apply --source="${SCRIPT_DIR}" --keep-going
+    fi
     return
   fi
 
-  # `.git` is a file rather than a directory inside a git worktree.
-  if [[ -e "${SCRIPT_DIR}/.git" ]]; then
-    run chezmoi init --apply --source="${SCRIPT_DIR}"
-  else
-    run chezmoi init --apply "${REPO_URL}"
+  # Remote / piped install: update an initialized checkout, initialize a
+  # pre-cloned one, or shallow-clone fresh.
+  if [[ -n "$source_path" && -d "$source_path" ]]; then
+    if [[ -f "${HOME}/.config/chezmoi/chezmoi.yaml" ]]; then
+      run chezmoi update --keep-going || {
+        warn "chezmoi update failed; applying current source state."
+        run chezmoi apply --keep-going
+      }
+    else
+      run chezmoi init --apply --source="${source_path}" --keep-going
+    fi
+    return
   fi
+
+  run chezmoi init --apply --depth=1 "${REPO_URL}"
 }
 
 parse_args() {
@@ -886,4 +1258,6 @@ main() {
   log "Environment bootstrap complete. Open a new shell to load zsh configuration."
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]:-}" == "${0}" || -z "${BASH_SOURCE[0]:-}" ]]; then
+  main "$@"
+fi

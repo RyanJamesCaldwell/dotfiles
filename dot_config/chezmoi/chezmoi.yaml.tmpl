@@ -6,5 +6,9 @@
     {{- $profile = $value -}}
   {{- end -}}
 {{- end -}}
+{{- $defaultSourceDir := joinPath .chezmoi.homeDir ".local/share/chezmoi" -}}
+{{- if ne .chezmoi.sourceDir $defaultSourceDir -}}
+sourceDir: {{ .chezmoi.sourceDir | toJson }}
+{{ end -}}
 data:
   profile: {{ $profile }}
