@@ -41,6 +41,7 @@ brew "zoxide"
 
 cask "1password"
 cask "1password-cli"
+cask "aside"
 cask "theboredteam/boring-notch/boring-notch", trusted: true
 cask "chatgpt"
 cask "codex"
@@ -55,4 +56,3 @@ cask "raycast"
 cask "rectangle"
 cask "tailscale-app"
 cask "wezterm"
-cask "zen"
