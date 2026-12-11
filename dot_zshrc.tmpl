@@ -107,6 +107,19 @@ _nvm_default_bin() {
   [[ -r "$alias_file" ]] || return 1
   IFS= read -r version < "$alias_file" || return 1
   [[ -n "$version" ]] || return 1
+{{- if ne .chezmoi.os "darwin" }}
+
+  # Use NVM's resolver for aliases like lts/*; the caller runs in a subshell,
+  # so this does not eagerly load NVM into the interactive shell.
+  case "$version" in
+    v[0-9]*|[0-9]*) ;;
+    *)
+      [[ -s "$NVM_DIR/nvm.sh" ]] || return 1
+      . "$NVM_DIR/nvm.sh" --no-use >/dev/null 2>&1 || return 1
+      version="$(nvm version default 2>/dev/null)" || return 1
+      ;;
+  esac
+{{- end }}
 
   case "$version" in
     v*) ;;

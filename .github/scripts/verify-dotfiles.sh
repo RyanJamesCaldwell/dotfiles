@@ -243,6 +243,28 @@ else
   pass "nvm is not installed; lazy wrapper correctly inactive"
 fi
 
+# Use a fixture because the minimal CI bootstrap does not install NVM.
+if [[ "$OS_FAMILY" == "linux" ]]; then
+  if nvm_fixture="$(mktemp -d)" &&
+    mkdir -p "$nvm_fixture/alias" "$nvm_fixture/versions/node/v22.17.0/bin" &&
+    printf '%s\n' 'lts/*' > "$nvm_fixture/alias/default" &&
+    printf '%s\n' '#!/bin/sh' 'exit 0' > "$nvm_fixture/versions/node/v22.17.0/bin/copilot" &&
+    chmod +x "$nvm_fixture/versions/node/v22.17.0/bin/copilot"; then
+    cat > "$nvm_fixture/nvm.sh" <<'NVM_FIXTURE'
+[[ "$1" == --no-use ]] || return 1
+nvm() {
+  [[ "$*" == "version default" ]] || return 1
+  printf '%s\n' v22.17.0
+}
+NVM_FIXTURE
+    NVM_DIR="$nvm_fixture" check_zsh_output "NVM lts/* default adds npm CLI binaries to PATH" \
+      'whence -p copilot' "$nvm_fixture/versions/node/v22.17.0/bin/copilot"
+  else
+    fail "could not create the NVM default alias fixture"
+  fi
+  [[ -z "$nvm_fixture" ]] || rm -rf -- "$nvm_fixture"
+fi
+
 section "Theme switching round-trip"
 # These checks rewrite the persisted theme, so remember what was there and put
 # it back at the end rather than leaving the machine on a test value.
