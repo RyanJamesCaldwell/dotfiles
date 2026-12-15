@@ -1432,7 +1432,7 @@ enabled = true,
 sections = {
 {
 section = "terminal",
-cmd = [[
+cmd = vim.trim([[
   _img=$(cat ~/.cache/nvim/dashboard_image 2>/dev/null | tr -d '\n')
   _img=${_img:-thisisfine.jpg}
   _src=~/.config/nvim/assets/$_img
@@ -1442,7 +1442,7 @@ cmd = [[
   mkdir -p ~/.cache/nvim
   [ -f "$_cache" ] && [ ! "$_src" -nt "$_cache" ] || chafa "$_src" --format symbols --symbols vhalf --size 60x17 --stretch > "$_cache"
   cat "$_cache"
-]],
+]]),
 height = 17,
 padding = 1,
 ttl = 0,
