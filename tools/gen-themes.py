@@ -788,15 +788,11 @@ def render_nvim(name: str) -> str:
     )
 
 
-def render_wezterm(name: str) -> str:
-    """The two Lua blocks dot_wezterm.lua needs, ready to paste.
-
-    The ansi/brights ramp is the same one Neovim gives :terminal, so a shell
-    inside the editor and a bare WezTerm pane render identically.
-    """
+def render_wezterm_scheme(name: str) -> str:
+    """Use the same ansi/brights ramp as Neovim's :terminal."""
     pal = PALETTES[name]
     quoted = lambda xs: ", ".join('"{}"'.format(x) for x in xs)
-    scheme = """\t{n} = {{
+    return """\t{n} = {{
 \t\tforeground = "{fg1}",
 \t\tbackground = "{bg0}",
 \t\tcursor_bg = "{accent}",
@@ -808,6 +804,12 @@ def render_wezterm(name: str) -> str:
 \t\tbrights = {{ {brights} }},
 \t}},""".format(n=name, ansi=quoted(pal["term"][:8]),
                 brights=quoted(pal["term"][8:]), **pal)
+
+
+def render_wezterm(name: str) -> str:
+    """The two Lua blocks dot_wezterm.lua needs, ready to paste."""
+    pal = PALETTES[name]
+    scheme = render_wezterm_scheme(name)
     spec = """\t{n} = {{
 \t\tcolor_scheme = "{n}",
 \t\ttab_bar = {{
@@ -839,20 +841,20 @@ def check() -> int:
         if current != content:
             stale.append(path.relative_to(REPO_ROOT))
 
-    # The WezTerm ramps are pasted by hand, so verify they still agree.
+    # Check each pasted scheme, not just the presence of its colours.
     lua = WEZTERM_FILE.read_text(encoding="utf-8") if WEZTERM_FILE.exists() else ""
+    schemes = lua.partition("local custom_color_schemes = {")[2].partition("\n}")[0]
     for name in PALETTES:
-        ansi = ", ".join('"{}"'.format(c) for c in PALETTES[name]["term"][:8])
-        brights = ", ".join('"{}"'.format(c) for c in PALETTES[name]["term"][8:])
-        if ansi not in lua or brights not in lua:
-            stale.append("{} ({} ramp)".format(
+        if render_wezterm_scheme(name) not in schemes:
+            stale.append("{} (see tools/gen-themes.py --wezterm {})".format(
                 WEZTERM_FILE.relative_to(REPO_ROOT), name))
 
     if stale:
         print("Stale generated files:", file=sys.stderr)
         for item in stale:
             print("  {}".format(item), file=sys.stderr)
-        print("\nRun tools/gen-themes.py to regenerate.", file=sys.stderr)
+        print("\nRun tools/gen-themes.py to regenerate Starship and Neovim files.",
+              file=sys.stderr)
         return 1
     print("{} generated theme files are up to date.".format(len(targets())))
     return 0
