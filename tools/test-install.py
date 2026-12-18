@@ -111,6 +111,69 @@ ensure_pnpm_setup
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.home / 'pnpm-setup-ran').exists())
 
+    def test_ensure_login_shell_switches_via_sudo_chsh(self):
+        result = self.shell('''
+OS_FAMILY=linux
+SUDO=fake_sudo
+USER=alice
+command() {
+  if [[ "$1" == -v && "$2" == zsh ]]; then printf '/usr/bin/zsh\n'; return 0; fi
+  builtin command "$@"
+}
+command_exists() { [[ "$1" == getent || "$1" == chsh ]]; }
+getent() { printf 'alice:x:1000:1000::/home/alice:/bin/bash\n'; }
+id() { printf '1000\n'; }
+fake_sudo() { printf '%s\n' "$*" > "$HOME/chsh-args"; }
+ensure_login_shell
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / 'chsh-args').read_text().strip(), 'chsh -s /usr/bin/zsh alice')
+
+    def test_ensure_login_shell_skips_when_already_zsh(self):
+        result = self.shell('''
+OS_FAMILY=linux
+SUDO=fake_sudo
+USER=alice
+command() {
+  if [[ "$1" == -v && "$2" == zsh ]]; then printf '/usr/bin/zsh\n'; return 0; fi
+  builtin command "$@"
+}
+command_exists() { [[ "$1" == getent || "$1" == chsh ]]; }
+getent() { printf 'alice:x:1000:1000::/home/alice:/usr/bin/zsh\n'; }
+fake_sudo() { touch "$HOME/chsh-ran"; }
+ensure_login_shell
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.home / 'chsh-ran').exists())
+
+    def test_ensure_wsl_windows_nerd_font_skips_when_installed(self):
+        fonts = self.home / 'win-fonts'
+        fonts.mkdir()
+        (fonts / 'JETBRAINSMONONERDFONTMONO-REGULAR.TTF').write_text('')
+        result = self.shell(f'''
+WSL_DISTRO_NAME=Ubuntu
+command_exists() {{ [[ "$1" == wslpath || "$1" == cmd.exe || "$1" == winget.exe ]]; }}
+wslpath() {{ printf '%s\\n' "{fonts}"; }}
+winget.exe() {{ touch "$HOME/winget-ran"; }}
+ensure_wsl_windows_nerd_font
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.home / 'winget-ran').exists())
+
+    def test_ensure_wsl_windows_nerd_font_installs_when_missing(self):
+        fonts = self.home / 'empty-fonts'
+        fonts.mkdir()
+        result = self.shell(f'''
+WSL_DISTRO_NAME=Ubuntu
+command_exists() {{ [[ "$1" == wslpath || "$1" == cmd.exe || "$1" == winget.exe ]]; }}
+wslpath() {{ printf '%s\\n' "{fonts}"; }}
+cmd.exe() {{ printf 'C:\\\\Users\\\\alice\\\\AppData\\\\Local\\r\\n'; }}
+winget.exe() {{ printf '%s\\n' "$*" > "$HOME/winget-args"; }}
+ensure_wsl_windows_nerd_font
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('DEVCOM.JetBrainsMonoNerdFont', (self.home / 'winget-args').read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

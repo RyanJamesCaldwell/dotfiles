@@ -1,0 +1,21 @@
+{{ if and (eq .chezmoi.os "linux") (not (env "CI")) }}#!/usr/bin/env bash
+set -euo pipefail
+
+[[ -n "${WSL_DISTRO_NAME:-}" || -n "${WSL_INTEROP:-}" ]] || exit 0
+dest_dir={{ .chezmoi.destDir | quote }}
+[[ "$dest_dir" == "${HOME}" ]] || exit 0
+src="${dest_dir}/.wezterm.lua"
+[[ -f "$src" ]] || exit 0
+command -v cmd.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1 || exit 0
+
+win_profile="$( (cd /mnt/c 2>/dev/null || true; cmd.exe /c "echo %USERPROFILE%") 2>/dev/null | tr -d '\r' || true )"
+[[ -n "$win_profile" && "$win_profile" != "%USERPROFILE%" ]] || exit 0
+
+win_home="$(wslpath -u "$win_profile" 2>/dev/null || true)"
+[[ -n "$win_home" && -d "$win_home" ]] || exit 0
+
+dest="${win_home}/.wezterm.lua"
+if ! cmp -s "$src" "$dest" 2>/dev/null; then
+  cp "$src" "$dest"
+fi
+{{ end }}

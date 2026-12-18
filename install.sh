@@ -124,6 +124,10 @@ is_minimal() {
   [[ "$MINIMAL" == "1" ]]
 }
 
+is_wsl() {
+  [[ -n "${WSL_DISTRO_NAME:-}" || -n "${WSL_INTEROP:-}" ]]
+}
+
 is_local_dotfiles_checkout() {
   [[ -e "${SCRIPT_DIR}/.git" && -f "${SCRIPT_DIR}/dot_zshrc.tmpl" ]]
 }
@@ -1012,6 +1016,39 @@ ensure_linux_nerd_font() {
   log "Installed JetBrainsMono Nerd Font"
 }
 
+windows_dir_has_nerd_font() {
+  local dir="$1"
+  [[ -d "$dir" ]] || return 1
+  local matches=()
+  shopt -s nullglob nocaseglob
+  matches=("${dir}"/JetBrainsMonoNerdFontMono*.ttf)
+  shopt -u nullglob nocaseglob
+  (( ${#matches[@]} > 0 ))
+}
+
+ensure_wsl_windows_nerd_font() {
+  is_wsl || return 0
+  command_exists wslpath && command_exists cmd.exe && command_exists winget.exe || return 0
+
+  local sys_fonts win_localappdata user_fonts
+  sys_fonts="$(wslpath -u 'C:\Windows\Fonts' 2>/dev/null || true)"
+  if [[ -n "$sys_fonts" ]] && windows_dir_has_nerd_font "$sys_fonts"; then
+    return 0
+  fi
+
+  win_localappdata="$( (cd /mnt/c 2>/dev/null || true; cmd.exe /c "echo %LOCALAPPDATA%") 2>/dev/null | tr -d '\r' || true )"
+  if [[ -n "$win_localappdata" && "$win_localappdata" != "%LOCALAPPDATA%" ]]; then
+    user_fonts="$(wslpath -u "${win_localappdata}\\Microsoft\\Windows\\Fonts" 2>/dev/null || true)"
+    if [[ -n "$user_fonts" ]] && windows_dir_has_nerd_font "$user_fonts"; then
+      return 0
+    fi
+  fi
+
+  log "Installing JetBrainsMono Nerd Font on Windows..."
+  winget.exe install --id DEVCOM.JetBrainsMonoNerdFont -e \
+    --accept-package-agreements --accept-source-agreements
+}
+
 launch_linux_core_stream_jobs() {
   command_exists chezmoi || spawn_job 1 "chezmoi" ensure_linux_chezmoi
   command_exists starship || spawn_job 1 "starship" ensure_linux_starship
@@ -1066,7 +1103,7 @@ install_linux_packages() {
       if [[ "$have_unzip" == "1" ]]; then
         launch_linux_extra_zip_jobs
       fi
-      if [[ "$LINUX_PKG_MANAGER" == "apt" ]] && ! command_exists wezterm; then
+      if ! is_wsl && [[ "$LINUX_PKG_MANAGER" == "apt" ]] && ! command_exists wezterm; then
         wezterm_deb_dir="$(mktemp -d)"
         spawn_job 0 "wezterm-download" download_linux_wezterm_deb "$wezterm_deb_dir"
       fi
@@ -1092,7 +1129,7 @@ install_linux_packages() {
     if ! is_minimal; then
       launch_linux_extra_stream_jobs
       launch_linux_extra_zip_jobs
-      if [[ "$LINUX_PKG_MANAGER" == "apt" ]] && ! command_exists wezterm; then
+      if ! is_wsl && [[ "$LINUX_PKG_MANAGER" == "apt" ]] && ! command_exists wezterm; then
         wezterm_deb_dir="$(mktemp -d)"
         spawn_job 0 "wezterm-download" download_linux_wezterm_deb "$wezterm_deb_dir"
       fi
@@ -1112,6 +1149,10 @@ install_linux_packages() {
       try_run apt_get install -y -qq -o Dpkg::Options::=--force-unsafe-io "${wezterm_deb_dir}/wezterm.deb"
     fi
     rm -rf "$wezterm_deb_dir"
+  fi
+
+  if ! is_minimal && is_wsl; then
+    try_run ensure_wsl_windows_nerd_font
   fi
 
   # Newly installed binaries may shadow earlier lookups.
@@ -1150,12 +1191,34 @@ ensure_oh_my_zsh() {
   return 1
 }
 
-report_login_shell() {
-  local zsh_path
+ensure_login_shell() {
+  local zsh_path user current_shell
   zsh_path="$(command -v zsh || true)"
   [[ -n "$zsh_path" ]] || return 0
-  [[ "$(basename -- "${SHELL:-}")" == "zsh" ]] && return 0
-  warn "Your login shell is ${SHELL:-unknown}. Run 'chsh -s ${zsh_path}' to switch to zsh."
+
+  user="${USER:-$(id -un)}"
+  current_shell=""
+  if command_exists getent; then
+    current_shell="$(getent passwd "$user" 2>/dev/null | cut -d: -f7 || true)"
+  fi
+  current_shell="${current_shell:-${SHELL:-}}"
+  [[ "$(basename -- "$current_shell")" == "zsh" ]] && return 0
+
+  if [[ "$OS_FAMILY" == "linux" ]] && command_exists chsh; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      if chsh -s "$zsh_path" "$user" >/dev/null 2>&1; then
+        log "Switched login shell to ${zsh_path}."
+        return 0
+      fi
+    elif [[ -n "$SUDO" ]]; then
+      if "$SUDO" chsh -s "$zsh_path" "$user" >/dev/null 2>&1; then
+        log "Switched login shell to ${zsh_path}."
+        return 0
+      fi
+    fi
+  fi
+
+  warn "Your login shell is ${current_shell:-unknown}. Run 'sudo chsh -s ${zsh_path} ${user}' to switch to zsh."
 }
 
 ensure_pnpm_setup() {
@@ -1253,7 +1316,7 @@ main() {
 
   apply_chezmoi
 
-  report_login_shell
+  ensure_login_shell
 
   log "Environment bootstrap complete. Open a new shell to load zsh configuration."
 }
