@@ -194,6 +194,9 @@ config.color_scheme = initial_overrides.color_scheme
 config.font = wezterm.font("JetBrainsMono Nerd Font Mono")
 config.font_size = 16
 config.scrollback_lines = 10000
+if wezterm.target_triple:find("windows") then
+	config.default_domain = "WSL:Ubuntu"
+end
 config.window_decorations = "RESIZE"
 config.status_update_interval = 1000
 config.window_padding = {
