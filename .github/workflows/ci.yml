@@ -160,3 +160,101 @@ jobs:
               printf '%-10s %s\n' "$tool" "(not installed)"
             fi
           done
+
+  validate-windows:
+    name: Validate on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install chezmoi
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = Join-Path $env:RUNNER_TEMP 'bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $chezmoiExe = Join-Path $binDir 'chezmoi.exe'
+          curl.exe -fsSL https://github.com/twpayne/chezmoi/releases/latest/download/chezmoi-windows-amd64.exe -o $chezmoiExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          & $chezmoiExe --version
+
+      - name: Check generated themes and WezTerm schemes
+        shell: pwsh
+        run: python tools/gen-themes.py --check
+
+      - name: Validate Windows Git and WezTerm configs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gitConfig = git config --file dot_gitconfig --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($expected in @(
+            'credential.https://github.com.helper=!PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" gh auth git-credential',
+            'credential.https://gist.github.com.helper=!PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" gh auth git-credential',
+            'include.path=~/.gitconfig.local'
+          )) {
+            if ($gitConfig -cnotcontains $expected) {
+              throw "dot_gitconfig missing expected entry: $expected"
+            }
+          }
+
+          $wezterm = Get-Content -Raw -Path dot_wezterm.lua
+          foreach ($expected in @(
+            'if wezterm.target_triple:find("windows") then',
+            'config.default_domain = "WSL:Ubuntu"',
+            'config.window_decorations = "TITLE | RESIZE"'
+          )) {
+            if (-not $wezterm.Contains($expected)) {
+              throw "dot_wezterm.lua missing expected Windows setting: $expected"
+            }
+          }
+
+      - name: Validate chezmoi render on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ciWorkdir = Join-Path $env:RUNNER_TEMP 'dotfiles-ci\chezmoi'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ciWorkdir
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $ciWorkdir 'home'), `
+            (Join-Path $ciWorkdir 'cache'), `
+            (Join-Path $ciWorkdir 'state') | Out-Null
+          "data:`n  profile: personal`n" | Set-Content -Path (Join-Path $ciWorkdir 'config.yaml') -Encoding utf8NoBOM
+
+          $commonArgs = @(
+            '--no-tty',
+            "--source=$PWD",
+            "--destination=$(Join-Path $ciWorkdir 'home')",
+            "--cache=$(Join-Path $ciWorkdir 'cache')",
+            "--persistent-state=$(Join-Path $ciWorkdir 'state\chezmoi.boltdb')",
+            "--config=$(Join-Path $ciWorkdir 'config.yaml')"
+          )
+
+          & chezmoi @commonArgs --refresh-externals=never apply --dry-run --verbose | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $renderedConfig = Get-Content -Raw -Path dot_config/chezmoi/chezmoi.yaml.tmpl | & chezmoi @commonArgs execute-template
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($renderedConfig -notmatch 'profile:\s*personal') {
+            throw 'chezmoi.yaml.tmpl did not render expected profile'
+          }
+
+          $prevCi = $env:CI
+          $env:CI = ''
+          try {
+            $renderedWslHook = Get-Content -Raw -Path run_after_95-sync-wezterm-wsl.sh.tmpl | & chezmoi @commonArgs execute-template
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:CI = $prevCi
+          }
+          if (-not [string]::IsNullOrWhiteSpace($renderedWslHook)) {
+            throw 'run_after_95-sync-wezterm-wsl.sh.tmpl must render empty on Windows'
+          }
+
+      - name: Run Windows-applicable test scripts
+        shell: bash
+        run: python tools/test-install.py
