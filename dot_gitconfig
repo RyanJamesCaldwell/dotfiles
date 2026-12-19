@@ -33,6 +33,14 @@
 [merge]
     conflictStyle = zdiff3
 
+[credential "https://github.com"]
+    helper =
+    helper = "!PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" gh auth git-credential"
+
+[credential "https://gist.github.com"]
+    helper =
+    helper = "!PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" gh auth git-credential"
+
 [include]
     path = ~/.gitconfig.local
 
