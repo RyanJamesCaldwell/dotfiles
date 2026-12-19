@@ -257,7 +257,8 @@ jobs:
 
       - name: Run Windows-applicable test scripts
         shell: bash
+        env:
+          SHELLOPTS: igncr
         run: |
           export PATH="/usr/bin:$PATH"
-          export SHELLOPTS=igncr
           python tools/test-install.py -v
