@@ -237,16 +237,16 @@ jobs:
           & chezmoi @commonArgs --refresh-externals=never apply --dry-run --verbose | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $renderedConfig = Get-Content -Raw -Path dot_config/chezmoi/chezmoi.yaml.tmpl | & chezmoi @commonArgs execute-template
+          $renderedConfig = (Get-Content -Raw -Path dot_config/chezmoi/chezmoi.yaml.tmpl | & chezmoi @commonArgs execute-template | Out-String)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($renderedConfig -notmatch 'profile:\s*personal') {
-            throw 'chezmoi.yaml.tmpl did not render expected profile'
+            throw "chezmoi.yaml.tmpl did not render expected profile: $renderedConfig"
           }
 
           $prevCi = $env:CI
           $env:CI = ''
           try {
-            $renderedWslHook = Get-Content -Raw -Path run_after_95-sync-wezterm-wsl.sh.tmpl | & chezmoi @commonArgs execute-template
+            $renderedWslHook = (Get-Content -Raw -Path run_after_95-sync-wezterm-wsl.sh.tmpl | & chezmoi @commonArgs execute-template | Out-String)
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             $env:CI = $prevCi
