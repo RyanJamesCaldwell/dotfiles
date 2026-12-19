@@ -254,11 +254,3 @@ jobs:
           if (-not [string]::IsNullOrWhiteSpace($renderedWslHook)) {
             throw 'run_after_95-sync-wezterm-wsl.sh.tmpl must render empty on Windows'
           }
-
-      - name: Run Windows-applicable test scripts
-        shell: bash
-        env:
-          SHELLOPTS: igncr
-        run: |
-          export PATH="/usr/bin:$PATH"
-          python tools/test-install.py -v

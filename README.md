@@ -142,7 +142,7 @@ CI runs three jobs on every push and pull request:
 
 - **Validate dotfiles** (`macos-latest`) — Brewfile lint, chezmoi dry-run render, Stylua formatting, and a Neovim plugin sync.
 - **Bootstrap on Ubuntu** (`ubuntu-latest`) — runs `./install.sh --minimal` twice (proving idempotency) and then the verification script.
-- **Validate on Windows** (`windows-latest`) — generated theme and WezTerm scheme checks, Windows Git/WezTerm config checks, chezmoi dry-run and template rendering, and `tools/test-install.py`.
+- **Validate on Windows** (`windows-latest`) — generated theme and WezTerm scheme checks, Windows Git and WezTerm config checks, and chezmoi dry-run and template rendering.
 
 ## Profiles
 
