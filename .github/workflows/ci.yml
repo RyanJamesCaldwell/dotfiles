@@ -257,4 +257,7 @@ jobs:
 
       - name: Run Windows-applicable test scripts
         shell: bash
-        run: python tools/test-install.py
+        run: |
+          export PATH="/usr/bin:$PATH"
+          export SHELLOPTS=igncr
+          python tools/test-install.py -v
