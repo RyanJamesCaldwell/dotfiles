@@ -1,6 +1,6 @@
 # dotfiles
 
-Personal macOS and Ubuntu/Debian environment managed with [chezmoi](https://www.chezmoi.io/). This repository keeps shell, Neovim, Git, and terminal configuration reproducible across machines using Homebrew on macOS and apt (plus a handful of upstream release binaries) on Linux.
+Personal macOS, Ubuntu/Debian, and Windows + WSL (Ubuntu) environment managed with [chezmoi](https://www.chezmoi.io/). This repository keeps shell, Neovim, Git, and terminal configuration reproducible across machines using Homebrew on macOS, apt (plus upstream release binaries) on Linux and WSL, and WezTerm on Windows.
 
 ## Quick Start
 
@@ -27,22 +27,35 @@ DOTFILES_MINIMAL=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/
 | --- | --- | --- |
 | macOS | Homebrew (`Brewfile`) | Reference platform; the rendered configuration is unchanged by Linux support. |
 | Ubuntu / Debian | apt + upstream release binaries in `~/.local/bin` | Neovim 0.12+, Tree-sitter CLI 0.26.1+, starship, chezmoi, lazygit, and (when apt is too old) fzf/eza/delta/gh come from upstream releases. |
+| Windows + WSL (Ubuntu) | WezTerm on Windows + Ubuntu bootstrap in WSL | Run `./install.sh` inside WSL Ubuntu; WezTerm runs natively on Windows and connects to `WSL:Ubuntu`. |
 
 Configuration is kept as close to identical as the platforms allow. Differences are expressed as chezmoi conditionals on `.chezmoi.os`, so each machine gets a single-platform `~/.zshrc` rather than runtime branching:
 
 - Homebrew paths, `terminal-notifier`, and the `Library/pnpm` prefix are macOS-only.
-- Linux uses `notify-send`, `~/.local/share/pnpm`, and `/usr/share/zsh-*` plugin paths.
+- Linux and WSL use `notify-send`, `~/.local/share/pnpm`, and `/usr/share/zsh-*` plugin paths.
 - macOS-only tools (`jordanbaird-ice`, `meetingbar`, `terminal-notifier`, `openapi-generator`) are simply not installed on Linux; the shell degrades gracefully when a tool is absent.
 
 The parity table mapping every `Brewfile` entry to its Linux equivalent lives in a comment block inside `install.sh`.
 
 `oven-sh/bun` and `stripe/stripe-cli` are third-party taps, and Homebrew refuses to load formulae from non-official taps unless they are trusted. Their `Brewfile` entries carry `trusted: true`, so `brew bundle` records the trust before installing and no manual `brew trust` step is needed.
 
+### Windows + WSL
+
+On Windows, WezTerm runs natively on the host while Zsh, Neovim, Git, Starship, and CLI tools run inside WSL Ubuntu:
+
+1. Install WSL with Ubuntu (`wsl --install -d Ubuntu`) and install [WezTerm](https://wezfurlong.org/wezterm/) on Windows.
+2. Inside WSL Ubuntu, run the Quick Start command (`./install.sh`, or `./install.sh --minimal`):
+   - Full WSL installs skip the Linux WezTerm `.deb` package and install `DEVCOM.JetBrainsMonoNerdFont` on Windows through `winget.exe` when missing.
+   - The Linux bootstrap switches the login shell to `zsh` with `sudo chsh`, and `chezmoi apply` copies `~/.wezterm.lua` to `%USERPROFILE%\.wezterm.lua` on Windows automatically (`run_after_95-sync-wezterm-wsl.sh.tmpl`) when applying to `$HOME` outside CI.
+3. Open WezTerm on Windows. `dot_wezterm.lua` detects Windows (`wezterm.target_triple:find("windows")`), sets `config.default_domain = "WSL:Ubuntu"`, and sets `config.window_decorations = "TITLE | RESIZE"` so the title bar stays visible.
+4. Run `gh auth login` in WSL for HTTPS Git access and private configuration sync. `dot_gitconfig` configures `gh auth git-credential` for `https://github.com` and `https://gist.github.com`, and includes `~/.gitconfig.local` at the end for machine-local Git settings that survive `chezmoi update`.
+
 ## Highlights
 
 - **Shell**: Zsh with oh-my-zsh, fzf integration, starship prompt, lazy nvm/asdf loading, aliases tuned for git, and `wt` sourced from `~/.config/wt/wt.zsh`.
 - **Editor**: Neovim 0.12+ with a Kickstart-based setup, Tree-sitter highlighting/indentation, Stylua formatting, and lazily-loaded plugins.
-- **Terminal**: WezTerm configuration for pane-focused workflows, rose-pine colors, and JetBrainsMono Nerd Font.
+- **Terminal**: WezTerm configuration for pane-focused workflows, synchronized theme palettes (`nightshade` default), JetBrainsMono Nerd Font, and Windows `WSL:Ubuntu` defaults.
+- **Git**: Delta side-by-side diffs, `gh auth git-credential` helpers for GitHub, and `~/.gitconfig.local` for machine-local overrides.
 - **Packages**: Brewfile defines CLI tools (asdf, gh, ripgrep, etc.) and GUI apps (WezTerm, ngrok, 1Password CLI).
 
 ## Theming
@@ -125,10 +138,11 @@ Use `chezmoi diff` to inspect changes before applying, and `chezmoi doctor` to v
 .github/scripts/verify-dotfiles.sh "$PWD"
 ```
 
-CI runs two jobs on every push and pull request:
+CI runs three jobs on every push and pull request:
 
 - **Validate dotfiles** (`macos-latest`) — Brewfile lint, chezmoi dry-run render, Stylua formatting, and a Neovim plugin sync.
 - **Bootstrap on Ubuntu** (`ubuntu-latest`) — runs `./install.sh --minimal` twice (proving idempotency) and then the verification script.
+- **Validate on Windows** (`windows-latest`) — generated theme and WezTerm scheme checks, Windows Git and WezTerm config checks, and chezmoi dry-run and template rendering.
 
 ## Profiles
 
