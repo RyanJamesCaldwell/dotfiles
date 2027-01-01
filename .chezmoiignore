@@ -7,3 +7,7 @@ README.md
 install.sh
 .config/nvim/.git
 .config/nvim/.github
+{{- if eq .chezmoi.os "windows" }}
+80-private-source-check.py
+90-private-source.py
+{{- end }}

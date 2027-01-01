@@ -1,0 +1,10 @@
+{{ if and (eq .chezmoi.os "windows") (not (env "CI")) -}}
+$ErrorActionPreference = 'Stop'
+$sourceDir = ConvertFrom-Json -InputObject @'
+{{ .chezmoi.sourceDir | toJson }}
+'@
+$destination = ConvertFrom-Json -InputObject @'
+{{ .chezmoi.destDir | toJson }}
+'@
+& (Join-Path $sourceDir 'tools\sync-agent-skills-windows.ps1') -Destination $destination
+{{- end }}
