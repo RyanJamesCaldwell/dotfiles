@@ -1,0 +1,14 @@
+{{ if and (eq .chezmoi.os "windows") (not (env "CI")) -}}
+{{ $externals := includeTemplate ".chezmoiexternal.toml" . | fromToml -}}
+$ErrorActionPreference = 'Stop'
+$sourceDir = ConvertFrom-Json -InputObject @'
+{{ .chezmoi.sourceDir | toJson }}
+'@
+$destination = ConvertFrom-Json -InputObject @'
+{{ .chezmoi.destDir | toJson }}
+'@
+$origin = ConvertFrom-Json -InputObject @'
+{{ (index $externals ".local/share/agent-skills" "url") | toJson }}
+'@
+& (Join-Path $sourceDir 'tools\sync-agent-skills-windows.ps1') -Destination $destination -ExpectedOrigin $origin
+{{- end }}
