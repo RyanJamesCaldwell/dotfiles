@@ -2,6 +2,7 @@
 tools
 docs
 AGENTS.md
+LICENSE
 README.md
 install.sh
 .config/nvim/.git

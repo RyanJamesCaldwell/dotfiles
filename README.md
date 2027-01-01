@@ -158,7 +158,8 @@ CI runs three jobs on every push and pull request:
 
 ## License
 
-MIT License © Ryan Caldwell
+[MIT License](LICENSE) © Ryan Caldwell. The Kickstart-based Neovim
+configuration retains its [separate license](dot_config/nvim/LICENSE.md).
 
 ## Private configuration
 
